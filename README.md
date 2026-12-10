@@ -1,5 +1,8 @@
 # gputty
 
+[![PyPI](https://img.shields.io/pypi/v/gputty)](https://pypi.org/project/gputty/)
+[![CI](https://github.com/NotSujanSharma/gputty/actions/workflows/ci.yml/badge.svg)](https://github.com/NotSujanSharma/gputty/actions/workflows/ci.yml)
+
 **A real terminal on Google Colab and Kaggle GPUs, from your own terminal.**
 
 No VS Code. No browser tab. No ngrok or SSH tunnels. One command and you're in a shell on a
@@ -22,27 +25,15 @@ Tesla T4, 15360 MiB
 
 ## Install
 
-With [uv](https://docs.astral.sh/uv/) (recommended):
-
 ```sh
-uv tool install git+https://github.com/NotSujanSharma/gputty
+uv tool install gputty      # with uv (recommended)
+pipx install gputty         # or with pipx
+uvx gputty --help           # or try it without installing
 ```
 
-Or with [pipx](https://pipx.pypa.io/):
-
-```sh
-pipx install git+https://github.com/NotSujanSharma/gputty
-```
-
-Or try it without installing:
-
-```sh
-uvx --from git+https://github.com/NotSujanSharma/gputty gputty --help
-```
-
-Requires Python 3.10+ on Linux or macOS. Upgrade with `uv tool upgrade gputty`
-(or `pipx upgrade gputty`). Wheels are also attached to each
-[GitHub release](https://github.com/NotSujanSharma/gputty/releases).
+Requires Python 3.10+ on Linux or macOS. Upgrade with `uv tool upgrade gputty` (or
+`pipx upgrade gputty`). To run the latest unreleased code, install from Git instead:
+`uv tool install git+https://github.com/NotSujanSharma/gputty`.
 
 ## Google Colab
 
@@ -109,7 +100,7 @@ uv build                      # build sdist + wheel into dist/
 ```
 
 Releases: bump `__version__` in `src/gputty/__init__.py`, commit, then push a matching `vX.Y.Z`
-tag. The release workflow builds the package and publishes a GitHub release.
+tag. The release workflow builds the package, publishes it to PyPI and creates a GitHub release.
 
 ## Disclaimer
 
