@@ -15,6 +15,7 @@ websocket. No tunnels, no notebooks, no VS Code.
   colab ls                    list assigned runtimes
   colab specs                 list runtime specs available to you
   colab rm [ID|--all]         release runtime(s)
+  colab -h, --help            show this help
 
 shell options:
   --gpu MODEL   e.g. T4, L4, A100   --tpu MODEL   e.g. V5E1
@@ -421,7 +422,10 @@ def cmd_rm(args: list[str]):
 
 def main():
     argv = sys.argv[1:]
-    cmd = argv[0] if argv and not argv[0].startswith("-") else "shell"
+    if "-h" in argv or "--help" in argv:
+        print(__doc__.strip())
+        return
+    cmd =argv[0] if argv and not argv[0].startswith("-") else "shell"
     rest = argv[1:] if argv and not argv[0].startswith("-") else argv
     match cmd:
         case "setup": cmd_setup()
@@ -430,7 +434,7 @@ def main():
         case "ls": cmd_ls()
         case "specs": cmd_specs()
         case "rm": cmd_rm(rest)
-        case "help" | "-h" | "--help": print(__doc__)
+        case "help": print(__doc__.strip())
         case _: die(f"unknown command {cmd}. Try: colab help")
 
 
