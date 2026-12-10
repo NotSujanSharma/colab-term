@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  smoke:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.10", "3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv build
+      - name: Smoke test the built wheel
+        run: |
+          W=$(ls dist/*.whl)
+          uvx --python ${{ matrix.python }} --from "$W" gputty --version
+          uvx --python ${{ matrix.python }} --from "$W" gputty colab -h
+          uvx --python ${{ matrix.python }} --from "$W" gputty kaggle -h
+          uvx --python ${{ matrix.python }} --from "$W" --with pip python -c "import gputty.colab, gputty.kaggle"

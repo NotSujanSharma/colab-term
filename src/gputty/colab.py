@@ -1,26 +1,23 @@
-#!/usr/bin/env -S uv run --quiet --script
-# /// script
-# requires-python = ">=3.10"
-# dependencies = ["websockets>=13"]
-# ///
-"""colab: a Google Colab terminal in your own terminal.
+"""gputty colab: a shell on a Google Colab runtime.
 
 Talks to the same public Colab API the official VS Code extension uses
 (colaboratory.googleapis.com) and attaches to the runtime's /colab/tty
-websocket. No tunnels, no notebooks, no VS Code.
+websocket.
 
-  colab setup                 fetch OAuth client config from the published extension
-  colab login                 sign in with Google (browser, loopback redirect)
-  colab [shell] [opts]        attach to a runtime (reuses one if assigned, else creates)
-  colab ls                    list assigned runtimes
-  colab specs                 list runtime specs available to you
-  colab rm [ID|--all]         release runtime(s)
-  colab -h, --help            show this help
+usage:
+  gputty colab login              sign in with Google (opens your browser)
+  gputty colab [shell] [opts]     attach (reuses an assigned runtime, else creates one)
+  gputty colab ls                 list assigned runtimes
+  gputty colab specs              list runtime types available to you
+  gputty colab rm [ID|--all]      release runtime(s)
+  gputty colab setup              re-fetch OAuth client config from the extension
 
 shell options:
-  --gpu MODEL   e.g. T4, L4, A100   --tpu MODEL   e.g. V5E1
-  --highmem     high-RAM shape       --new         always create a new runtime
-  --id ID       attach to a specific runtime
+  --gpu [MODEL]   GPU runtime: T4 (default), L4, A100, ...
+  --tpu [MODEL]   TPU runtime: V5E1 (default), ...
+  --highmem       high-RAM shape
+  --new           always create a new runtime
+  --id ID         attach to a specific runtime
 
 While attached: press Enter then ~. to detach (like ssh).
 """
@@ -28,30 +25,26 @@ While attached: press Enter then ~. to detach (like ssh).
 import asyncio
 import base64
 import codecs
+import gzip
 import hashlib
 import http.server
 import io
 import json
-import os
 import re
 import secrets
-import shutil
-import signal
 import sys
-import termios
 import threading
 import time
-import tty
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 import webbrowser
 import zipfile
-import gzip
-from pathlib import Path
 
-CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "colab-term"
+from ._common import config_dir, die, info, interact, parse_command, write_private, write_stdout
+
+CONFIG_DIR = config_dir("colab", legacy="colab-term")
 CLIENT_FILE = CONFIG_DIR / "client.json"
 CREDS_FILE = CONFIG_DIR / "credentials.json"
 
@@ -66,24 +59,12 @@ VSIX_URL = (
 CLIENT_AGENT = {"X-Colab-Client-Agent": "vscode"}
 
 
-def die(msg: str, code: int = 1):
-    print(f"colab: {msg}", file=sys.stderr)
-    sys.exit(code)
-
-
-def write_private(path: Path, data: dict):
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(data, f, indent=2)
-
-
 # --------------------------------------------------------------------------- #
 # OAuth client config (pulled from the published extension, not hardcoded)
 # --------------------------------------------------------------------------- #
 
 def cmd_setup():
-    print("Downloading the Colab VS Code extension package to read its OAuth client config…")
+    info("Downloading the Colab VS Code extension package to read its OAuth client config…")
     with urllib.request.urlopen(VSIX_URL) as r:
         raw = r.read()
     if raw[:2] == b"\x1f\x8b":
@@ -95,7 +76,7 @@ def cmd_setup():
     if not (cid and sec):
         die("couldn't find client config in the extension bundle (format changed?)")
     write_private(CLIENT_FILE, {"client_id": cid.group(1), "client_secret": sec.group(1)})
-    print(f"Saved {CLIENT_FILE}")
+    info(f"Saved {CLIENT_FILE}")
 
 
 def load_client() -> dict:
@@ -159,7 +140,7 @@ def cmd_login():
         "code_challenge": challenge,
         "code_challenge_method": "S256",
     })
-    print("Opening your browser to sign in. If it doesn't open, visit:\n\n  " + url + "\n")
+    info("Opening your browser to sign in. If it doesn't open, visit:\n\n  " + url + "\n")
     webbrowser.open(url)
     done.wait()
     srv.shutdown()
@@ -178,12 +159,12 @@ def cmd_login():
         die("no refresh token returned")
     tok["expiry"] = time.time() + tok.get("expires_in", 3600)
     write_private(CREDS_FILE, tok)
-    print(f"Signed in. Credentials saved to {CREDS_FILE}")
+    info(f"Signed in. Credentials saved to {CREDS_FILE}")
 
 
 def access_token() -> str:
     if not CREDS_FILE.exists():
-        die("not signed in. Run: colab login")
+        die("not signed in. Run: gputty colab login")
     creds = json.loads(CREDS_FILE.read_text())
     if creds.get("expiry", 0) - 60 > time.time():
         return creds["access_token"]
@@ -250,7 +231,7 @@ def raise_op_error(op: dict):
         return
     reasons = [d.get("reason") for d in err.get("details", []) if isinstance(d, dict)]
     hints = {
-        "TOO_MANY_ACTIVE_RUNTIMES": "too many active runtimes; release one with `colab rm`",
+        "TOO_MANY_ACTIVE_RUNTIMES": "too many active runtimes; release one with `gputty colab rm`",
         "QUOTA_EXCEEDED_USAGE_TIME": "insufficient quota to assign this runtime",
         "DENYLISTED": "this account is blocked from Colab runtimes",
     }
@@ -262,7 +243,8 @@ def raise_op_error(op: dict):
 
 def create_runtime(variant: str, accelerator: str, shape: str) -> dict:
     body = {"runtimeSpec": {"variant": variant, "accelerator": accelerator, "shape": shape}}
-    print(f"Assigning a {variant.removeprefix('VARIANT_')} {'' if accelerator == 'NONE' else accelerator + ' '}runtime…", file=sys.stderr)
+    hw = variant.removeprefix("VARIANT_") + ("" if accelerator == "NONE" else f" {accelerator}")
+    info(f"Assigning a {hw} runtime…")
     op = api("POST", "/v1beta/runtimes", body, requestId=str(uuid.uuid4()))
     while not op.get("done"):
         op_id = op["name"].removeprefix("operations/")
@@ -284,90 +266,64 @@ async def attach(rt: dict):
 
     # Refresh to get a fresh proxy token.
     rt = api("GET", f"/v1beta/runtimes/{runtime_id(rt)}")
-    info = rt["connectionInfo"]
-    base = urllib.parse.urlparse(info["url"])
+    conn = rt["connectionInfo"]
+    base = urllib.parse.urlparse(conn["url"])
     ws_url = base._replace(scheme="wss" if base.scheme == "https" else "ws", path="/colab/tty").geturl()
-    headers = {**CLIENT_AGENT, "X-Colab-Runtime-Proxy-Token": info["token"]}
+    headers = {**CLIENT_AGENT, "X-Colab-Runtime-Proxy-Token": conn["token"]}
 
-    print(f"Connected to {describe(rt)}  (Enter ~. to detach)\r", file=sys.stderr)
+    info(f"Connected to {describe(rt)}  (Enter ~. to detach)\r")
     async with websockets.connect(ws_url, additional_headers=headers, max_size=None, ping_interval=20) as ws:
-        loop = asyncio.get_running_loop()
-        fd = sys.stdin.fileno()
-        old = termios.tcgetattr(fd)
-        tty.setraw(fd)
+        # The tty endpoint takes text, so decode keystrokes without splitting UTF-8 sequences.
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
-        detach = asyncio.Event()
-        at_line_start = [True]
-        tilde = [False]
 
-        async def send_size():
-            cols, rows = shutil.get_terminal_size()
-            await ws.send(json.dumps({"cols": cols, "rows": rows}))
+        def send(msg: dict):
+            asyncio.ensure_future(ws.send(json.dumps(msg)))
 
-        def on_stdin():
-            data = os.read(fd, 4096)
-            if not data:
-                detach.set()
-                return
-            out = []
-            for ch in decoder.decode(data):
-                # ssh-style escape: <Enter>~.
-                if tilde[0]:
-                    tilde[0] = False
-                    if ch == ".":
-                        detach.set()
-                        return
-                    if ch != "~":
-                        out.append("~")
-                elif at_line_start[0] and ch == "~":
-                    tilde[0] = True
-                    continue
-                out.append(ch)
-                at_line_start[0] = ch in "\r\n"
-            if out:
-                asyncio.ensure_future(ws.send(json.dumps({"data": "".join(out)})))
+        def send_input(data: bytes):
+            text = decoder.decode(data)
+            if text:
+                send({"data": text})
 
-        async def pump_out():
+        async def pump_output():
             async for msg in ws:
                 try:
                     payload = json.loads(msg)
                 except ValueError:
                     continue
                 if isinstance(payload, dict) and isinstance(payload.get("data"), str):
-                    os.write(sys.stdout.fileno(), payload["data"].encode())
-            detach.set()
+                    write_stdout(payload["data"].encode())
 
-        loop.add_reader(fd, on_stdin)
-        loop.add_signal_handler(signal.SIGWINCH, lambda: asyncio.ensure_future(send_size()))
-        try:
-            await send_size()
-            out_task = asyncio.create_task(pump_out())
-            await detach.wait()
-            out_task.cancel()
-        finally:
-            loop.remove_reader(fd)
-            loop.remove_signal_handler(signal.SIGWINCH)
-            termios.tcsetattr(fd, termios.TCSADRAIN, old)
-    print(f"\nDetached. Runtime {runtime_id(rt)} is still assigned (`colab rm` to release).", file=sys.stderr)
+        await interact(send_input, lambda cols, rows: send({"cols": cols, "rows": rows}), pump_output)
+    info(f"\nDetached. Runtime {runtime_id(rt)} is still assigned (`gputty colab rm` to release).")
 
+
+# --------------------------------------------------------------------------- #
+# Commands
+# --------------------------------------------------------------------------- #
 
 def cmd_shell(args: list[str]):
     variant, accelerator, shape = "VARIANT_CPU", "NONE", "SHAPE_STANDARD"
     new, want_id = False, None
-    it = iter(args)
-    for a in it:
-        if a == "--gpu":
-            variant, accelerator = "VARIANT_GPU", next(it, "T4").upper()
-        elif a == "--tpu":
-            variant, accelerator = "VARIANT_TPU", next(it, "V5E1").upper()
+    i = 0
+    while i < len(args):
+        a = args[i]
+        has_value = i + 1 < len(args) and not args[i + 1].startswith("-")
+        if a in ("--gpu", "--tpu"):
+            variant = "VARIANT_GPU" if a == "--gpu" else "VARIANT_TPU"
+            accelerator = args[i + 1].upper() if has_value else ("T4" if a == "--gpu" else "V5E1")
+            i += has_value
         elif a == "--highmem":
             shape = "SHAPE_HIGHMEM"
         elif a == "--new":
             new = True
         elif a == "--id":
-            want_id = next(it, None)
+            if not has_value:
+                die("--id needs a runtime ID (see `gputty colab ls`)")
+            want_id = args[i + 1]
+            i += 1
         else:
             die(f"unknown option {a}")
+        i += 1
 
     if not sys.stdin.isatty():
         die("stdin is not a terminal")
@@ -401,8 +357,8 @@ def cmd_specs():
     for s in api("GET", "/v1beta/runtimespecs").get("runtimeSpecs", []):
         k = s.get("key", {})
         flag = "" if s.get("eligible") else "  (not eligible)"
-        print(f"{k.get('variant','').removeprefix('VARIANT_'):4} {k.get('accelerator','NONE'):8} "
-              f"{k.get('shape','').removeprefix('SHAPE_').lower()}{flag}")
+        print(f"{k.get('variant', '').removeprefix('VARIANT_'):4} {k.get('accelerator', 'NONE'):8} "
+              f"{k.get('shape', '').removeprefix('SHAPE_').lower()}{flag}")
 
 
 def cmd_rm(args: list[str]):
@@ -413,20 +369,18 @@ def cmd_rm(args: list[str]):
     else:
         rts = list_runtimes()
         if len(rts) != 1:
-            die("specify a runtime ID or --all (see `colab ls`)")
+            die("specify a runtime ID or --all (see `gputty colab ls`)")
         ids = [runtime_id(rts[0])]
     for i in ids:
         api("DELETE", f"/v1beta/runtimes/{i}", allowMissing="true")
         print(f"Released {i}")
 
 
-def main():
-    argv = sys.argv[1:]
+def main(argv: list[str]):
     if "-h" in argv or "--help" in argv:
         print(__doc__.strip())
         return
-    cmd =argv[0] if argv and not argv[0].startswith("-") else "shell"
-    rest = argv[1:] if argv and not argv[0].startswith("-") else argv
+    cmd, rest = parse_command(argv)
     match cmd:
         case "setup": cmd_setup()
         case "login": cmd_login()
@@ -435,8 +389,4 @@ def main():
         case "specs": cmd_specs()
         case "rm": cmd_rm(rest)
         case "help": print(__doc__.strip())
-        case _: die(f"unknown command {cmd}. Try: colab help")
-
-
-if __name__ == "__main__":
-    main()
+        case _: die(f"unknown command {cmd}. Try: gputty colab -h")

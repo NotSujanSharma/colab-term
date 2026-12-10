@@ -1,0 +1,34 @@
+[project]
+name = "gputty"
+dynamic = ["version"]
+description = "A real terminal on Google Colab and Kaggle GPUs, from your own terminal."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Sujan Sharma" }]
+requires-python = ">=3.10"
+dependencies = ["websockets>=13"]
+keywords = ["colab", "kaggle", "gpu", "terminal", "jupyter", "cli"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Terminals",
+]
+
+[project.urls]
+Homepage = "https://github.com/NotSujanSharma/gputty"
+Issues = "https://github.com/NotSujanSharma/gputty/issues"
+
+[project.scripts]
+gputty = "gputty.cli:main"
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/gputty/__init__.py"

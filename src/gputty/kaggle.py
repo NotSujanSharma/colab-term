@@ -1,30 +1,26 @@
-#!/usr/bin/env -S uv run --quiet --script
-# /// script
-# requires-python = ">=3.10"
-# dependencies = ["websockets>=13"]
-# ///
-"""kaggle-term: a Kaggle notebook terminal in your own terminal.
+"""gputty kaggle: a shell on a Kaggle notebook session.
 
 Starts an interactive Kaggle session through the Kaggle API (the same
-CreateKernelSession call the Kaggle SDK exposes), then runs a real bash PTY
+CreateKernelSession call the Kaggle SDK exposes), then runs bash on a PTY
 inside the session's kernel and relays it over Jupyter comm messages. Kaggle's
 proxy blocks Jupyter's own terminal websocket, so the kernel does the work.
 
-  kaggle-term [shell] [opts]    attach (reuses a live session, else starts one)
-  kaggle-term ls                list sessions started by kaggle-term
-  kaggle-term rm [ID|--all]     stop session(s)
-  kaggle-term -h, --help        show this help
+usage:
+  gputty kaggle [shell] [opts]    attach (reuses a running session, else starts one)
+  gputty kaggle ls                list sessions started by gputty
+  gputty kaggle rm [ID|--all]     stop session(s)
 
 shell options:
-  --gpu           T4 GPU session         --tpu       TPU v5e-8 session
-  --machine NAME  raw Kaggle machine shape (e.g. NvidiaTeslaT4)
-  --notebook S    run in an existing notebook you own (owner/slug)
-                  default: <you>/kaggle-term, created on first use
-  --no-internet   start the session without internet access
-  --new           always start a new session
+  --gpu             2x T4 GPU session
+  --tpu             TPU v5e-8 session
+  --machine NAME    raw Kaggle machine shape (e.g. NvidiaTeslaT4)
+  --notebook SLUG   run in a notebook you own (owner/slug)
+                    default: <you>/gputty, a private empty notebook created on first use
+  --no-internet     start the session without internet access
+  --new             always start a new session
 
-Auth: KAGGLE_API_TOKEN, or ~/.kaggle/access_token (what `kaggle auth login` writes).
-While attached: press Enter then ~. to detach. This stops the shell, not the session.
+Auth: KAGGLE_API_TOKEN, or ~/.kaggle/access_token (written by `kaggle auth login`).
+While attached: press Enter then ~. to detach. This ends the shell, not the session.
 """
 
 import asyncio
@@ -32,23 +28,22 @@ import base64
 import json
 import os
 import shutil
-import signal
 import sys
-import termios
 import time
-import tty
 import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
 
-CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "kaggle-term"
+# Kaggle's front end 404s some default urllib requests (seen with Python 3.14),
+# so every request carries our own User-Agent.
+from ._common import USER_AGENT, config_dir, die, info, interact, parse_command, write_private, write_stdout
+
+CONFIG_DIR = config_dir("kaggle", legacy="kaggle-term")
 SESSIONS_FILE = CONFIG_DIR / "sessions.json"
 API = "https://api.kaggle.com/v1"
-NOTEBOOK_SLUG = "kaggle-term"
+NOTEBOOK_SLUG = "gputty"
 SHAPES = {"--gpu": "NvidiaTeslaT4", "--tpu": "TpuV5E8"}
-# Kaggle's front end 404s some default urllib requests (seen with Python 3.14).
-USER_AGENT = "kaggle-term/1.0"
 
 # Runs inside the Kaggle kernel: registers a comm target that forks bash on a
 # PTY and streams it back. Registered on the kernel's own comm manager since
@@ -111,15 +106,6 @@ def __kaggle_term_boot():
 __kaggle_term_boot()
 del __kaggle_term_boot
 '''
-
-
-def die(msg: str, code: int = 1):
-    print(f"kaggle-term: {msg}", file=sys.stderr)
-    sys.exit(code)
-
-
-def info(msg: str):
-    print(msg, file=sys.stderr)
 
 
 # --------------------------------------------------------------------------- #
@@ -235,10 +221,7 @@ def load_sessions() -> list[dict]:
 
 
 def save_sessions(sessions: list[dict]):
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(SESSIONS_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(sessions, f, indent=2)
+    write_private(SESSIONS_FILE, sessions)
 
 
 def jupyter(url: str, path: str, method: str = "GET"):
@@ -273,7 +256,7 @@ def age(s: dict) -> str:
 
 def jmsg(msg_type: str, content: dict, session: str) -> dict:
     return {
-        "header": {"msg_id": uuid.uuid4().hex, "msg_type": msg_type, "username": "kaggle-term",
+        "header": {"msg_id": uuid.uuid4().hex, "msg_type": msg_type, "username": "gputty",
                    "session": session, "date": "", "version": "5.3"},
         "parent_header": {}, "metadata": {}, "content": content, "channel": "shell", "buffers": [],
     }
@@ -304,71 +287,29 @@ async def attach(s: dict):
                                                     "data": {"r": [rows, cols]}}, sess)))
 
         info(f"Connected to Kaggle session {s['id']} ({s['machine']})  (Enter ~. to detach)\r")
-        loop = asyncio.get_running_loop()
-        fd = sys.stdin.fileno()
-        old = termios.tcgetattr(fd)
-        tty.setraw(fd)
-        done = asyncio.Event()
-        at_line_start, tilde = True, False
 
         def send(data: dict):
             asyncio.ensure_future(ws.send(json.dumps(jmsg("comm_msg", {"comm_id": comm_id, "data": data}, sess))))
 
-        def on_stdin():
-            nonlocal at_line_start, tilde
-            data = os.read(fd, 4096)
-            if not data:
-                done.set()
-                return
-            out = bytearray()
-            for b in data:
-                # ssh-style escape: <Enter>~.
-                if tilde:
-                    tilde = False
-                    if b == ord("."):
-                        done.set()
-                        return
-                    if b != ord("~"):
-                        out.append(ord("~"))
-                elif at_line_start and b == ord("~"):
-                    tilde = True
-                    continue
-                out.append(b)
-                at_line_start = b in (10, 13)
-            if out:
-                send({"i": base64.b64encode(bytes(out)).decode()})
-
-        def on_resize():
-            c, r = shutil.get_terminal_size()
-            send({"r": [r, c]})
-
-        async def pump_out():
+        async def pump_output():
             async for raw in ws:
                 m = json.loads(raw)
                 c = m.get("content", {})
                 if c.get("comm_id") != comm_id:
                     continue
                 if m["msg_type"] == "comm_msg" and "o" in c.get("data", {}):
-                    os.write(sys.stdout.fileno(), base64.b64decode(c["data"]["o"]))
+                    write_stdout(base64.b64decode(c["data"]["o"]))
                 elif m["msg_type"] == "comm_close":
                     break
-            done.set()
 
-        loop.add_reader(fd, on_stdin)
-        loop.add_signal_handler(signal.SIGWINCH, on_resize)
+        await interact(lambda data: send({"i": base64.b64encode(data).decode()}),
+                       lambda cols, rows: send({"r": [rows, cols]}),
+                       pump_output)
         try:
-            out_task = asyncio.create_task(pump_out())
-            await done.wait()
-            out_task.cancel()
-            try:
-                await ws.send(json.dumps(jmsg("comm_close", {"comm_id": comm_id, "data": {}}, sess)))
-            except Exception:
-                pass
-        finally:
-            loop.remove_reader(fd)
-            loop.remove_signal_handler(signal.SIGWINCH)
-            termios.tcsetattr(fd, termios.TCSADRAIN, old)
-    info(f"\nDetached. Session {s['id']} is still running (`kaggle-term rm` to stop it).")
+            await ws.send(json.dumps(jmsg("comm_close", {"comm_id": comm_id, "data": {}}, sess)))
+        except Exception:
+            pass
+    info(f"\nDetached. Session {s['id']} is still running (`gputty kaggle rm` to stop it).")
 
 
 # --------------------------------------------------------------------------- #
@@ -414,7 +355,7 @@ def cmd_shell(args: list[str]):
 def cmd_ls():
     sessions = live_sessions()
     if not sessions:
-        print("No running sessions started by kaggle-term.")
+        print("No running sessions started by gputty.")
     for s in sessions:
         print(f"{s['id']}  {s['machine']:14} {s['notebook']}  up {age(s)}")
 
@@ -428,7 +369,7 @@ def cmd_rm(args: list[str]):
     elif len(sessions) == 1:
         targets = sessions
     else:
-        die("specify a session ID or --all (see `kaggle-term ls`)")
+        die("specify a session ID or --all (see `gputty kaggle ls`)")
     for s in targets:
         cancel_session(int(s["id"]))
         print(f"Stopped {s['id']}")
@@ -436,23 +377,17 @@ def cmd_rm(args: list[str]):
     save_sessions([s for s in load_sessions() if int(s["id"]) not in ids])
 
 
-def main():
-    argv = sys.argv[1:]
+def main(argv: list[str]):
     if "-h" in argv or "--help" in argv:
         print(__doc__.strip())
         return
-    cmd = argv[0] if argv and not argv[0].startswith("-") else "shell"
-    rest = argv[1:] if argv and not argv[0].startswith("-") else argv
+    cmd, rest = parse_command(argv)
     try:
         match cmd:
             case "shell": cmd_shell(rest)
             case "ls": cmd_ls()
             case "rm": cmd_rm(rest)
             case "help": print(__doc__.strip())
-            case _: die(f"unknown command {cmd}. Try: kaggle-term -h")
+            case _: die(f"unknown command {cmd}. Try: gputty kaggle -h")
     except KaggleError as e:
         die(f"Kaggle API error {e}")
-
-
-if __name__ == "__main__":
-    main()
