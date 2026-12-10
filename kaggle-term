@@ -1,0 +1,458 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["websockets>=13"]
+# ///
+"""kaggle-term: a Kaggle notebook terminal in your own terminal.
+
+Starts an interactive Kaggle session through the Kaggle API (the same
+CreateKernelSession call the Kaggle SDK exposes), then runs a real bash PTY
+inside the session's kernel and relays it over Jupyter comm messages. Kaggle's
+proxy blocks Jupyter's own terminal websocket, so the kernel does the work.
+
+  kaggle-term [shell] [opts]    attach (reuses a live session, else starts one)
+  kaggle-term ls                list sessions started by kaggle-term
+  kaggle-term rm [ID|--all]     stop session(s)
+  kaggle-term -h, --help        show this help
+
+shell options:
+  --gpu           T4 GPU session         --tpu       TPU v5e-8 session
+  --machine NAME  raw Kaggle machine shape (e.g. NvidiaTeslaT4)
+  --notebook S    run in an existing notebook you own (owner/slug)
+                  default: <you>/kaggle-term, created on first use
+  --no-internet   start the session without internet access
+  --new           always start a new session
+
+Auth: KAGGLE_API_TOKEN, or ~/.kaggle/access_token (what `kaggle auth login` writes).
+While attached: press Enter then ~. to detach. This stops the shell, not the session.
+"""
+
+import asyncio
+import base64
+import json
+import os
+import shutil
+import signal
+import sys
+import termios
+import time
+import tty
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "kaggle-term"
+SESSIONS_FILE = CONFIG_DIR / "sessions.json"
+API = "https://api.kaggle.com/v1"
+NOTEBOOK_SLUG = "kaggle-term"
+SHAPES = {"--gpu": "NvidiaTeslaT4", "--tpu": "TpuV5E8"}
+# Kaggle's front end 404s some default urllib requests (seen with Python 3.14).
+USER_AGENT = "kaggle-term/1.0"
+
+# Runs inside the Kaggle kernel: registers a comm target that forks bash on a
+# PTY and streams it back. Registered on the kernel's own comm manager since
+# the standalone `comm` package keeps a separate registry on older ipykernel.
+BOOT = r'''
+def __kaggle_term_boot():
+    import os, pty, fcntl, termios, struct, threading, base64, signal
+    k = get_ipython().kernel
+    cm = getattr(k, "comm_manager", None)
+    if cm is None:
+        from comm import get_comm_manager
+        cm = get_comm_manager()
+
+    def target(comm, msg):
+        rows, cols = msg["content"]["data"].get("r", [24, 80])
+        pid, fd = pty.fork()
+        if pid == 0:
+            if os.path.isdir("/kaggle/working"):
+                os.chdir("/kaggle/working")
+            os.execvpe("bash", ["bash", "-l"], dict(os.environ, TERM="xterm-256color"))
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+        def pump():
+            while True:
+                try:
+                    data = os.read(fd, 65536)
+                except OSError:
+                    break
+                if not data:
+                    break
+                comm.send({"o": base64.b64encode(data).decode()})
+            try:
+                os.waitpid(pid, 0)
+            except Exception:
+                pass
+            try:
+                comm.close()
+            except Exception:
+                pass
+
+        threading.Thread(target=pump, daemon=True).start()
+
+        @comm.on_msg
+        def _in(m):
+            d = m["content"]["data"]
+            if "i" in d:
+                os.write(fd, base64.b64decode(d["i"]))
+            if "r" in d:
+                fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", d["r"][0], d["r"][1], 0, 0))
+
+        @comm.on_close
+        def _close(m):
+            try:
+                os.kill(pid, signal.SIGHUP)
+            except Exception:
+                pass
+
+    cm.register_target("kaggle_term", target)
+
+__kaggle_term_boot()
+del __kaggle_term_boot
+'''
+
+
+def die(msg: str, code: int = 1):
+    print(f"kaggle-term: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def info(msg: str):
+    print(msg, file=sys.stderr)
+
+
+# --------------------------------------------------------------------------- #
+# Kaggle API
+# --------------------------------------------------------------------------- #
+
+def token() -> str:
+    tok = os.environ.get("KAGGLE_API_TOKEN")
+    if tok:
+        return tok.strip()
+    path = Path.home() / ".kaggle" / "access_token"
+    if path.exists():
+        return path.read_text().strip()
+    die("no Kaggle token. Run `kaggle auth login` or set KAGGLE_API_TOKEN")
+
+
+class KaggleError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(f"{status}: {message}")
+        self.status = status
+
+
+def call(service: str, method: str, body: dict) -> dict:
+    req = urllib.request.Request(
+        f"{API}/{service}/{method}",
+        data=json.dumps(body).encode(),
+        headers={"Authorization": f"Bearer {token()}", "Content-Type": "application/json",
+                 "User-Agent": USER_AGENT},
+    )
+    try:
+        with urllib.request.urlopen(req) as r:
+            text = r.read()
+            return json.loads(text) if text else {}
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="replace")
+        try:
+            detail = json.loads(detail)["error"]["message"]
+        except Exception:
+            pass
+        raise KaggleError(e.code, detail) from None
+
+
+def username() -> str:
+    r = call("security.OAuthService", "IntrospectToken", {"token": token()})
+    if not r.get("active") or not r.get("username"):
+        die("Kaggle token is invalid or expired. Run `kaggle auth login`")
+    return r["username"]
+
+
+def ensure_notebook(slug: str):
+    """Create a private, empty notebook to host sessions, without running it."""
+    user, name = slug.split("/", 1)
+    try:
+        call("kernels.KernelsApiService", "GetKernel", {"userName": user, "kernelSlug": name})
+        return
+    except KaggleError as e:
+        if e.status not in (403, 404):
+            raise
+    info(f"Creating private notebook {slug} to host sessions…")
+    nb = {"cells": [{"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": []}],
+          "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"}},
+          "nbformat": 4, "nbformat_minor": 5}
+    r = call("kernels.KernelsApiService", "SaveKernel", {
+        "slug": slug, "newTitle": name, "text": json.dumps(nb), "language": "python",
+        "kernelType": "notebook", "isPrivate": True, "enableInternet": True,
+        "kernelExecutionType": "QUICK_SAVE",
+    })
+    if r.get("error"):
+        die(f"couldn't create notebook {slug}: {r['error']}")
+
+
+def create_session(slug: str, machine: str, internet: bool) -> dict:
+    body = {"slug": slug, "language": "python", "kernelType": "notebook", "enableInternet": internet}
+    if machine:
+        body["machineShape"] = machine
+    info(f"Starting a {machine or 'CPU'} session on {slug}…")
+    # A freshly created notebook can 404 for a short while; retry briefly.
+    for attempt in range(6):
+        try:
+            op = call("kernels.KernelsApiService", "CreateKernelSession", body)
+            break
+        except KaggleError as e:
+            if e.status != 404 or attempt == 5:
+                raise
+            time.sleep(5)
+    sid = op.get("metadata", {}).get("kernelSessionId")
+    deadline = time.time() + 600
+    while not op.get("done"):
+        if time.time() > deadline:
+            die(f"session {sid} did not start within 10 minutes")
+        time.sleep(3)
+        op = call("common.OperationsService", "GetOperation", {"name": op["name"]})
+    if op.get("error"):
+        die(f"session failed to start: {op['error'].get('message', op['error'])}")
+    url = op.get("response", {}).get("jupyterUrl")
+    if not url:
+        die(f"session started but no Jupyter URL was returned: {op}")
+    return {"id": sid, "url": url, "machine": machine or "CPU", "notebook": slug, "started": int(time.time())}
+
+
+def cancel_session(sid: int):
+    call("kernels.KernelsApiService", "CancelKernelSession", {"kernelSessionId": sid})
+
+
+# --------------------------------------------------------------------------- #
+# Local session bookkeeping (URLs embed an access token: keep the file private)
+# --------------------------------------------------------------------------- #
+
+def load_sessions() -> list[dict]:
+    if not SESSIONS_FILE.exists():
+        return []
+    return json.loads(SESSIONS_FILE.read_text())
+
+
+def save_sessions(sessions: list[dict]):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(SESSIONS_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(sessions, f, indent=2)
+
+
+def jupyter(url: str, path: str, method: str = "GET"):
+    req = urllib.request.Request(url + path, method=method, data=b"" if method == "POST" else None,
+                                 headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.loads(r.read() or b"null")
+
+
+def alive(s: dict) -> bool:
+    try:
+        jupyter(s["url"], "/api/status")
+        return True
+    except Exception:
+        return False
+
+
+def live_sessions() -> list[dict]:
+    sessions = [s for s in load_sessions() if alive(s)]
+    save_sessions(sessions)
+    return sessions
+
+
+def age(s: dict) -> str:
+    m = (int(time.time()) - s["started"]) // 60
+    return f"{m // 60}h{m % 60:02d}m" if m >= 60 else f"{m}m"
+
+
+# --------------------------------------------------------------------------- #
+# Terminal relay over Jupyter kernel comms
+# --------------------------------------------------------------------------- #
+
+def jmsg(msg_type: str, content: dict, session: str) -> dict:
+    return {
+        "header": {"msg_id": uuid.uuid4().hex, "msg_type": msg_type, "username": "kaggle-term",
+                   "session": session, "date": "", "version": "5.3"},
+        "parent_header": {}, "metadata": {}, "content": content, "channel": "shell", "buffers": [],
+    }
+
+
+async def attach(s: dict):
+    import websockets
+
+    kernels = jupyter(s["url"], "/api/kernels")
+    kid = kernels[0]["id"] if kernels else jupyter(s["url"], "/api/kernels", "POST")["id"]
+    sess = uuid.uuid4().hex
+    ws_url = s["url"].replace("https://", "wss://", 1) + f"/api/kernels/{kid}/channels?session_id={sess}"
+
+    async with websockets.connect(ws_url, max_size=None, ping_interval=20) as ws:
+        boot = jmsg("execute_request", {"code": BOOT, "silent": True, "store_history": False,
+                                        "user_expressions": {}, "allow_stdin": False, "stop_on_error": True}, sess)
+        await ws.send(json.dumps(boot))
+        while True:
+            m = json.loads(await ws.recv())
+            if m["msg_type"] == "execute_reply" and m["parent_header"].get("msg_id") == boot["header"]["msg_id"]:
+                if m["content"]["status"] != "ok":
+                    die(f"failed to start shell in kernel: {m['content'].get('evalue')}")
+                break
+
+        comm_id = uuid.uuid4().hex
+        cols, rows = shutil.get_terminal_size()
+        await ws.send(json.dumps(jmsg("comm_open", {"comm_id": comm_id, "target_name": "kaggle_term",
+                                                    "data": {"r": [rows, cols]}}, sess)))
+
+        info(f"Connected to Kaggle session {s['id']} ({s['machine']})  (Enter ~. to detach)\r")
+        loop = asyncio.get_running_loop()
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        tty.setraw(fd)
+        done = asyncio.Event()
+        at_line_start, tilde = True, False
+
+        def send(data: dict):
+            asyncio.ensure_future(ws.send(json.dumps(jmsg("comm_msg", {"comm_id": comm_id, "data": data}, sess))))
+
+        def on_stdin():
+            nonlocal at_line_start, tilde
+            data = os.read(fd, 4096)
+            if not data:
+                done.set()
+                return
+            out = bytearray()
+            for b in data:
+                # ssh-style escape: <Enter>~.
+                if tilde:
+                    tilde = False
+                    if b == ord("."):
+                        done.set()
+                        return
+                    if b != ord("~"):
+                        out.append(ord("~"))
+                elif at_line_start and b == ord("~"):
+                    tilde = True
+                    continue
+                out.append(b)
+                at_line_start = b in (10, 13)
+            if out:
+                send({"i": base64.b64encode(bytes(out)).decode()})
+
+        def on_resize():
+            c, r = shutil.get_terminal_size()
+            send({"r": [r, c]})
+
+        async def pump_out():
+            async for raw in ws:
+                m = json.loads(raw)
+                c = m.get("content", {})
+                if c.get("comm_id") != comm_id:
+                    continue
+                if m["msg_type"] == "comm_msg" and "o" in c.get("data", {}):
+                    os.write(sys.stdout.fileno(), base64.b64decode(c["data"]["o"]))
+                elif m["msg_type"] == "comm_close":
+                    break
+            done.set()
+
+        loop.add_reader(fd, on_stdin)
+        loop.add_signal_handler(signal.SIGWINCH, on_resize)
+        try:
+            out_task = asyncio.create_task(pump_out())
+            await done.wait()
+            out_task.cancel()
+            try:
+                await ws.send(json.dumps(jmsg("comm_close", {"comm_id": comm_id, "data": {}}, sess)))
+            except Exception:
+                pass
+        finally:
+            loop.remove_reader(fd)
+            loop.remove_signal_handler(signal.SIGWINCH)
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    info(f"\nDetached. Session {s['id']} is still running (`kaggle-term rm` to stop it).")
+
+
+# --------------------------------------------------------------------------- #
+# Commands
+# --------------------------------------------------------------------------- #
+
+def cmd_shell(args: list[str]):
+    machine, notebook, internet, new = "", None, True, False
+    it = iter(args)
+    for a in it:
+        if a in SHAPES:
+            machine = SHAPES[a]
+        elif a == "--machine":
+            machine = next(it, None) or die("--machine needs a value")
+        elif a == "--notebook":
+            notebook = next(it, None) or die("--notebook needs owner/slug")
+        elif a == "--no-internet":
+            internet = False
+        elif a == "--new":
+            new = True
+        else:
+            die(f"unknown option {a}")
+    if not sys.stdin.isatty():
+        die("stdin is not a terminal")
+
+    want = machine or "CPU"
+    s = None
+    if not new:
+        s = next((x for x in live_sessions() if x["machine"] == want
+                  and (notebook is None or x["notebook"] == notebook)), None)
+    if s is None:
+        if notebook is None:
+            notebook = f"{username()}/{NOTEBOOK_SLUG}"
+            ensure_notebook(notebook)
+        s = create_session(notebook, machine, internet)
+        save_sessions(load_sessions() + [s])
+    try:
+        asyncio.run(attach(s))
+    except KeyboardInterrupt:
+        pass
+
+
+def cmd_ls():
+    sessions = live_sessions()
+    if not sessions:
+        print("No running sessions started by kaggle-term.")
+    for s in sessions:
+        print(f"{s['id']}  {s['machine']:14} {s['notebook']}  up {age(s)}")
+
+
+def cmd_rm(args: list[str]):
+    sessions = live_sessions()
+    if args == ["--all"]:
+        targets = sessions
+    elif args:
+        targets = [s for s in sessions if str(s["id"]) in args] or [{"id": int(a)} for a in args]
+    elif len(sessions) == 1:
+        targets = sessions
+    else:
+        die("specify a session ID or --all (see `kaggle-term ls`)")
+    for s in targets:
+        cancel_session(int(s["id"]))
+        print(f"Stopped {s['id']}")
+    ids = {int(s["id"]) for s in targets}
+    save_sessions([s for s in load_sessions() if int(s["id"]) not in ids])
+
+
+def main():
+    argv = sys.argv[1:]
+    if "-h" in argv or "--help" in argv:
+        print(__doc__.strip())
+        return
+    cmd = argv[0] if argv and not argv[0].startswith("-") else "shell"
+    rest = argv[1:] if argv and not argv[0].startswith("-") else argv
+    try:
+        match cmd:
+            case "shell": cmd_shell(rest)
+            case "ls": cmd_ls()
+            case "rm": cmd_rm(rest)
+            case "help": print(__doc__.strip())
+            case _: die(f"unknown command {cmd}. Try: kaggle-term -h")
+    except KaggleError as e:
+        die(f"Kaggle API error {e}")
+
+
+if __name__ == "__main__":
+    main()
