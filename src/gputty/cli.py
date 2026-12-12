@@ -9,12 +9,17 @@ Run `gputty colab -h` or `gputty kaggle -h` for backend commands and options.
 While attached: press Enter then ~. to detach (like ssh).
 """
 
+import socket
 import sys
+import urllib.error
+
+from websockets.exceptions import WebSocketException
 
 from . import __version__
 from ._common import Fatal
 
 BACKENDS = {"colab": "colab", "kaggle": "kaggle"}
+NETWORK_ERRORS = (urllib.error.URLError, ConnectionError, TimeoutError, socket.gaierror, WebSocketException)
 
 
 def main(argv: list[str] | None = None):
@@ -37,6 +42,9 @@ def main(argv: list[str] | None = None):
         backend.main(rest)
     except Fatal as e:
         print(f"gputty {name}: {e}", file=sys.stderr)
+        sys.exit(1)
+    except NETWORK_ERRORS as e:
+        print(f"gputty {name}: network error: {e}", file=sys.stderr)
         sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(130)

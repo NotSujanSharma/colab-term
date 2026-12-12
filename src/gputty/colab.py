@@ -293,8 +293,20 @@ async def attach(rt: dict):
                 if isinstance(payload, dict) and isinstance(payload.get("data"), str):
                     write_stdout(payload["data"].encode())
 
-        await interact(send_input, lambda cols, rows: send({"cols": cols, "rows": rows}), pump_output)
-    info(f"\nDetached. Runtime {runtime_id(rt)} is still assigned (`gputty colab rm` to release).")
+        detached = await interact(send_input, lambda cols, rows: send({"cols": cols, "rows": rows}), pump_output)
+    rid = runtime_id(rt)
+    if not detached:
+        try:
+            assigned = rid in {runtime_id(r) for r in list_runtimes()}
+        except Exception:
+            info(f"\nConnection lost, and Colab can't be reached right now. If runtime {rid} is still "
+                 "assigned, `gputty colab` reattaches to your shell once you're back online.")
+            return
+        if not assigned:
+            info(f"\nRuntime {rid} is no longer assigned (released, or hit its idle or run-time limit).")
+            return
+    what = "Detached" if detached else "Disconnected (the shell exited or the connection dropped)"
+    info(f"\n{what}. Runtime {rid} is still assigned: `gputty colab` reattaches, `gputty colab rm` releases it.")
 
 
 # --------------------------------------------------------------------------- #

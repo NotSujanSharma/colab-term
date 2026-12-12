@@ -1,9 +1,9 @@
 """gputty kaggle: a shell (or Jupyter server) on a Kaggle notebook session.
 
 Starts an interactive Kaggle session through the Kaggle API (the same
-CreateKernelSession call the Kaggle SDK exposes), then runs bash on a PTY
-inside the session's kernel and relays it over Jupyter comm messages. Kaggle's
-proxy blocks Jupyter's own terminal websocket, so the kernel does the work.
+CreateKernelSession call the Kaggle SDK exposes), then runs a tmux shell on a
+PTY inside the session's kernel and relays it over Jupyter comm messages.
+Kaggle's proxy blocks Jupyter's own terminal websocket, so the kernel does the work.
 
 usage:
   gputty kaggle [shell] [opts]    attach (reuses a running session, else starts one)
@@ -22,7 +22,8 @@ shell / server options:
   --new             always start a new session
 
 Auth: KAGGLE_API_TOKEN, or ~/.kaggle/access_token (written by `kaggle auth login`).
-While attached: press Enter then ~. to detach. This ends the shell, not the session.
+While attached: press Enter then ~. to detach. The shell keeps running in tmux on the
+session; `gputty kaggle` reattaches to it, with its output, even after a dropped connection.
 The server URL embeds an access token: anyone with it controls the session.
 """
 
@@ -48,12 +49,15 @@ API = "https://api.kaggle.com/v1"
 NOTEBOOK_SLUG = "gputty"
 SHAPES = {"--gpu": "NvidiaTeslaT4", "--tpu": "TpuV5E8"}
 
-# Runs inside the Kaggle kernel: registers a comm target that forks bash on a
-# PTY and streams it back. Registered on the kernel's own comm manager since
-# the standalone `comm` package keeps a separate registry on older ipykernel.
+# Runs inside the Kaggle kernel: registers a comm target that forks a tmux client
+# on a PTY and streams it back. The tmux session outlives the client, so a later
+# attach (or one after a dropped connection) picks up the same shell; -D detaches
+# stale clients, which would otherwise pin the window to their old size.
+# Registered on the kernel's own comm manager since the standalone `comm`
+# package keeps a separate registry on older ipykernel.
 BOOT = r'''
 def __kaggle_term_boot():
-    import os, pty, fcntl, termios, struct, threading, base64, signal
+    import os, pty, fcntl, termios, struct, threading, base64, signal, shutil
     k = get_ipython().kernel
     cm = getattr(k, "comm_manager", None)
     if cm is None:
@@ -66,7 +70,10 @@ def __kaggle_term_boot():
         if pid == 0:
             if os.path.isdir("/kaggle/working"):
                 os.chdir("/kaggle/working")
-            os.execvpe("bash", ["bash", "-l"], dict(os.environ, TERM="xterm-256color"))
+            env = dict(os.environ, TERM="xterm-256color", SHELL="/bin/bash")
+            if shutil.which("tmux"):
+                os.execvpe("tmux", ["tmux", "new-session", "-A", "-D", "-s", "gputty", "bash -l"], env)
+            os.execvpe("bash", ["bash", "-l"], env)
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
         def pump():
@@ -235,10 +242,12 @@ def jupyter(url: str, path: str, method: str = "GET"):
 
 
 def alive(s: dict) -> bool:
+    """Whether the session's Jupyter server still answers. A network failure on our
+    side raises instead, so an offline machine never forgets running sessions."""
     try:
         jupyter(s["url"], "/api/status")
         return True
-    except Exception:
+    except urllib.error.HTTPError:
         return False
 
 
@@ -299,11 +308,13 @@ async def attach(s: dict):
                                                     "data": {"r": [rows, cols]}}, sess)))
 
         info(f"Connected to Kaggle session {s['id']} ({s['machine']})  (Enter ~. to detach)\r")
+        shell_closed = False
 
         def send(data: dict):
             asyncio.ensure_future(ws.send(json.dumps(jmsg("comm_msg", {"comm_id": comm_id, "data": data}, sess))))
 
         async def pump_output():
+            nonlocal shell_closed
             async for raw in ws:
                 m = json.loads(raw)
                 c = m.get("content", {})
@@ -312,16 +323,39 @@ async def attach(s: dict):
                 if m["msg_type"] == "comm_msg" and "o" in c.get("data", {}):
                     write_stdout(base64.b64decode(c["data"]["o"]))
                 elif m["msg_type"] == "comm_close":
+                    shell_closed = True
                     break
 
-        await interact(lambda data: send({"i": base64.b64encode(data).decode()}),
-                       lambda cols, rows: send({"r": [rows, cols]}),
-                       pump_output)
+        detached = await interact(lambda data: send({"i": base64.b64encode(data).decode()}),
+                                  lambda cols, rows: send({"r": [rows, cols]}),
+                                  pump_output)
         try:
             await ws.send(json.dumps(jmsg("comm_close", {"comm_id": comm_id, "data": {}}, sess)))
         except Exception:
             pass
-    info(f"\nDetached. Session {s['id']} is still running (`gputty kaggle rm` to stop it).")
+    report_disconnect(s, detached, shell_closed)
+
+
+def report_disconnect(s: dict, detached: bool, shell_closed: bool):
+    sid = s["id"]
+    if not detached:
+        try:
+            up = alive(s)
+        except Exception:
+            info(f"\nConnection lost, and Kaggle can't be reached right now. If session {sid} is still up, "
+                 "`gputty kaggle` reattaches to your shell once you're back online.")
+            return
+        if not up:
+            save_sessions([x for x in load_sessions() if x["id"] != sid])
+            info(f"\nKaggle session {sid} has ended (stopped, or hit its idle or run-time limit).")
+            return
+    if detached:
+        what = "Detached. Your shell is still running"
+    elif shell_closed:
+        what = "The shell exited or was detached from tmux"
+    else:
+        what = "Connection lost. Your shell is still running"
+    info(f"\n{what}. Session {sid} is up: `gputty kaggle` reattaches, `gputty kaggle rm` stops it.")
 
 
 # --------------------------------------------------------------------------- #

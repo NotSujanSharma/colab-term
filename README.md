@@ -19,10 +19,14 @@ Tesla T4, 15360 MiB
 Tesla T4, 15360 MiB
 ```
 
-| Backend          | Hardware                                     | Shell survives detach |
-| ---------------- | -------------------------------------------- | --------------------- |
-| `gputty colab`   | CPU, GPU (T4, L4, A100… per your plan), TPU  | yes (runs in tmux)    |
-| `gputty kaggle`  | CPU, 2× T4 GPU, TPU v5e-8                    | no                    |
+| Backend          | Hardware                                     |
+| ---------------- | -------------------------------------------- |
+| `gputty colab`   | CPU, GPU (T4, L4, A100… per your plan), TPU  |
+| `gputty kaggle`  | CPU, 2× T4 GPU, TPU v5e-8                    |
+
+On both, your shell runs in tmux on the remote machine, so it survives detaching and dropped
+connections: run `gputty colab` / `gputty kaggle` again and you're back in the same shell, with
+its output.
 
 ## Install
 
@@ -84,11 +88,15 @@ back to the notebook.
 
 ## Detaching and quotas
 
-Press **Enter, then `~.`** to detach, like ssh. Detaching **leaves the runtime/session running
-and consuming quota** until you `rm` it or the provider's idle timeout kicks in.
+Press **Enter, then `~.`** to detach, like ssh. Your shell keeps running in tmux, and so does
+anything you started in it: a training run carries on while you're away, and if your connection
+drops, the next `gputty colab` / `gputty kaggle` reattaches to it. Typing `exit` ends the shell;
+the next attach starts a fresh one.
 
-On Colab your shell lives in tmux, so it is still there when you reconnect. On Kaggle each
-connection starts a fresh shell; run long jobs with `nohup … &` so they survive a detach.
+Detaching **leaves the runtime/session running and consuming quota** until you `rm` it or the
+provider's idle or run-time limit ends it. gputty tells you which happened when you get
+disconnected. When a session ends, its files go with it, so save checkpoints somewhere persistent
+(Hugging Face Hub, a Kaggle dataset, GCS) during long runs.
 
 `-h` / `--help` works on every command.
 
@@ -106,7 +114,7 @@ connection starts a fresh shell; run long jobs with `nohup … &` so they surviv
 
 1. `CreateKernelSession` starts an interactive session and returns its Jupyter server URL.
 2. Kaggle's proxy blocks Jupyter's terminal websocket, so gputty opens the kernel's websocket
-   instead and runs a few lines of Python in the kernel that fork `bash` on a PTY.
+   instead and runs a few lines of Python in the kernel that fork a tmux client on a PTY.
 3. Terminal I/O and resizes are relayed over Jupyter comm messages.
 4. `server` just hands you the session's Jupyter URL. Kernels and their websockets work through
    the proxy; only the terminal websocket is blocked.

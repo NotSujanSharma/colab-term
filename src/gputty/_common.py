@@ -1,6 +1,7 @@
 """Helpers shared by the colab and kaggle backends."""
 
 import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -74,12 +75,13 @@ async def interact(
     send_input: Callable[[bytes], None],
     send_resize: Callable[[int, int], None],
     pump_output: Callable[[], Awaitable[None]],
-):
+) -> bool:
     """Put the local terminal in raw mode and relay it until detach or remote close.
 
     send_input(data) and send_resize(cols, rows) are called from the event loop;
-    pump_output() should write remote output to stdout and return when the
-    remote side closes.
+    pump_output() should write remote output to stdout and return (or raise, if
+    the connection broke) when the remote side closes. Returns True if the user
+    detached, False if the remote side ended the connection.
     """
     loop = asyncio.get_running_loop()
     fd = sys.stdin.fileno()
@@ -110,11 +112,16 @@ async def interact(
         out_task = asyncio.create_task(pump_output())
         out_task.add_done_callback(lambda _: done.set())
         await done.wait()
+        detached = not out_task.done()
         out_task.cancel()
+        # Retrieve the task's exception (e.g. a dropped websocket) so asyncio doesn't log it.
+        with contextlib.suppress(BaseException):
+            await out_task
     finally:
         loop.remove_reader(fd)
         loop.remove_signal_handler(signal.SIGWINCH)
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    return detached
 
 
 def write_stdout(data: bytes):
