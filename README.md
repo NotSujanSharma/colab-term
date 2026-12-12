@@ -3,7 +3,8 @@
 [![PyPI](https://img.shields.io/pypi/v/gputty)](https://pypi.org/project/gputty/)
 [![CI](https://github.com/NotSujanSharma/gputty/actions/workflows/ci.yml/badge.svg)](https://github.com/NotSujanSharma/gputty/actions/workflows/ci.yml)
 
-**A real terminal on Google Colab and Kaggle GPUs, from your own terminal.**
+**A real terminal on Google Colab and Kaggle GPUs, from your own terminal.** Plus Kaggle GPUs as a
+remote Jupyter server for JupyterLab or VS Code.
 
 No VS Code. No browser tab. No ngrok or SSH tunnels. One command and you're in a shell on a
 T4 / L4 / A100 / TPU machine, ready to `pip install`, `git clone` and train.
@@ -55,12 +56,31 @@ kaggle auth login            # once, via the official Kaggle CLI (or set KAGGLE_
 gputty kaggle                # CPU session (reuses a running one)
 gputty kaggle --gpu          # 2× T4 GPU session
 gputty kaggle --tpu          # TPU v5e-8 session
+gputty kaggle server --gpu   # print the session's Jupyter server URL (see below)
 gputty kaggle ls             # sessions started by gputty
 gputty kaggle rm             # stop the session (or: rm <id> / rm --all)
 ```
 
 Sessions run in a private, empty notebook named `<you>/gputty`, created on first use. Pass
 `--notebook owner/slug` to use one of your own notebooks (and its attached datasets) instead.
+
+### Kaggle notebooks in your own editor
+
+Kaggle has no VS Code extension, but every session runs a Jupyter server. `gputty kaggle server`
+starts (or reuses) a session and prints its URL, so any client that can connect to a remote
+Jupyter server can run notebooks on Kaggle's GPUs:
+
+```sh
+gputty kaggle server --gpu
+```
+
+- **JupyterLab:** run the `jupyter lab --gateway-url=… --GatewayClient.ws_url=…` command it
+  prints. JupyterLab runs locally, with your local files, and kernels run on Kaggle.
+- **VS Code:** *Select Kernel → Existing Jupyter Server*, then paste the URL.
+
+`gputty kaggle` shells and editor kernels can share one session. The URL embeds an access token, so
+treat it like a password. Files written to `/kaggle/working` stay on the session and aren't saved
+back to the notebook.
 
 ## Detaching and quotas
 
@@ -88,6 +108,8 @@ connection starts a fresh shell; run long jobs with `nohup … &` so they surviv
 2. Kaggle's proxy blocks Jupyter's terminal websocket, so gputty opens the kernel's websocket
    instead and runs a few lines of Python in the kernel that fork `bash` on a PTY.
 3. Terminal I/O and resizes are relayed over Jupyter comm messages.
+4. `server` just hands you the session's Jupyter URL. Kernels and their websockets work through
+   the proxy; only the terminal websocket is blocked.
 
 Credentials and session URLs stay on your machine in `~/.config/gputty/` (mode 600).
 

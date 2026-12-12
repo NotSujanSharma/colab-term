@@ -1,4 +1,4 @@
-"""gputty kaggle: a shell on a Kaggle notebook session.
+"""gputty kaggle: a shell (or Jupyter server) on a Kaggle notebook session.
 
 Starts an interactive Kaggle session through the Kaggle API (the same
 CreateKernelSession call the Kaggle SDK exposes), then runs bash on a PTY
@@ -7,10 +7,12 @@ proxy blocks Jupyter's own terminal websocket, so the kernel does the work.
 
 usage:
   gputty kaggle [shell] [opts]    attach (reuses a running session, else starts one)
+  gputty kaggle server [opts]     print the session's Jupyter server URL, for
+                                  VS Code, JupyterLab or any remote-Jupyter client
   gputty kaggle ls                list sessions started by gputty
   gputty kaggle rm [ID|--all]     stop session(s)
 
-shell options:
+shell / server options:
   --gpu             2x T4 GPU session
   --tpu             TPU v5e-8 session
   --machine NAME    raw Kaggle machine shape (e.g. NvidiaTeslaT4)
@@ -21,6 +23,7 @@ shell options:
 
 Auth: KAGGLE_API_TOKEN, or ~/.kaggle/access_token (written by `kaggle auth login`).
 While attached: press Enter then ~. to detach. This ends the shell, not the session.
+The server URL embeds an access token: anyone with it controls the session.
 """
 
 import asyncio
@@ -254,6 +257,16 @@ def age(s: dict) -> str:
 # Terminal relay over Jupyter kernel comms
 # --------------------------------------------------------------------------- #
 
+def shell_kernel(s: dict) -> str:
+    """The session's own notebook kernel, not one an editor opened via `server`."""
+    sessions = jupyter(s["url"], "/api/sessions")
+    own = [x["kernel"]["id"] for x in sessions if x.get("path") == "__notebook_source__.ipynb"]
+    if own:
+        return own[0]
+    kernels = jupyter(s["url"], "/api/kernels")
+    return kernels[0]["id"] if kernels else jupyter(s["url"], "/api/kernels", "POST")["id"]
+
+
 def jmsg(msg_type: str, content: dict, session: str) -> dict:
     return {
         "header": {"msg_id": uuid.uuid4().hex, "msg_type": msg_type, "username": "gputty",
@@ -265,8 +278,7 @@ def jmsg(msg_type: str, content: dict, session: str) -> dict:
 async def attach(s: dict):
     import websockets
 
-    kernels = jupyter(s["url"], "/api/kernels")
-    kid = kernels[0]["id"] if kernels else jupyter(s["url"], "/api/kernels", "POST")["id"]
+    kid = shell_kernel(s)
     sess = uuid.uuid4().hex
     ws_url = s["url"].replace("https://", "wss://", 1) + f"/api/kernels/{kid}/channels?session_id={sess}"
 
@@ -316,7 +328,8 @@ async def attach(s: dict):
 # Commands
 # --------------------------------------------------------------------------- #
 
-def cmd_shell(args: list[str]):
+def get_session(args: list[str]) -> dict:
+    """Reuse a running session matching the options, else start one."""
     machine, notebook, internet, new = "", None, True, False
     it = iter(args)
     for a in it:
@@ -332,8 +345,6 @@ def cmd_shell(args: list[str]):
             new = True
         else:
             die(f"unknown option {a}")
-    if not sys.stdin.isatty():
-        die("stdin is not a terminal")
 
     want = machine or "CPU"
     s = None
@@ -346,10 +357,32 @@ def cmd_shell(args: list[str]):
             ensure_notebook(notebook)
         s = create_session(notebook, machine, internet)
         save_sessions(load_sessions() + [s])
+    return s
+
+
+def cmd_shell(args: list[str]):
+    if not sys.stdin.isatty():
+        die("stdin is not a terminal")
+    s = get_session(args)
     try:
         asyncio.run(attach(s))
     except KeyboardInterrupt:
         pass
+
+
+def cmd_server(args: list[str]):
+    s = get_session(args)
+    url = s["url"].rstrip("/") + "/"
+    ws_url = url.replace("https://", "wss://", 1)
+    info(f"Kaggle session {s['id']} ({s['machine']}) is serving Jupyter at:\n")
+    print(url)
+    # jupyter_server derives the gateway's websocket URL by lowercasing --gateway-url,
+    # which mangles the token in Kaggle's path, so pass it explicitly.
+    info(
+        "\nVS Code:    Select Kernel > Existing Jupyter Server, then paste the URL\n"
+        f"JupyterLab: jupyter lab --gateway-url='{url}' --GatewayClient.ws_url='{ws_url}'\n"
+        "\nThe URL embeds an access token; keep it private. Stop with `gputty kaggle rm`."
+    )
 
 
 def cmd_ls():
@@ -385,6 +418,7 @@ def main(argv: list[str]):
     try:
         match cmd:
             case "shell": cmd_shell(rest)
+            case "server": cmd_server(rest)
             case "ls": cmd_ls()
             case "rm": cmd_rm(rest)
             case "help": print(__doc__.strip())
